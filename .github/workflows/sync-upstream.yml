@@ -1,10 +1,20 @@
 name: Sync from upstream (fxfall/ZWRT)
 
-# 自动把上游 fxfall/ZWRT 的 next 分支同步到本 fork
-# 触发: 每小时检查一次 + 手动触发
+# 把上游 fxfall/ZWRT 的 next 分支同步到本 fork（FJHOU/ZWRT）
+# 触发: 每小时整点检查一次 + 手动触发
+#
+# 2026-12 修复说明:
+#   旧版用 `git fetch upstream next --depth=1` 取上游，会让 runner 上的仓库进入
+#   shallow 状态，历史在 FETCH_HEAD 处被截断；随后 `git merge upstream/next`
+#   因为找不到共同祖先而直接报
+#       fatal: refusing to merge unrelated histories   (exit 128)
+#   即使 fork 与上游本来共享完整历史也一样失败。已用本地夹具复现（T1）。
+#   现在改为：先 unshallow（若被污染）→ 只抓 next 一支且不带 --depth →
+#   先判祖先关系再决定 merge。三种场景实测通过（T2/T3）。
+
 on:
   schedule:
-    - cron: '0 * * * *'      # 每小时第 0 分钟
+    - cron: '0 * * * *'
   workflow_dispatch:
     inputs:
       force:
@@ -15,15 +25,20 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  # 定时与手动同时触发时不要互相打断（会留下半合并状态）
+  group: sync-upstream-next
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
-    # 避免 fork 的定时任务被禁用后误报，这里直接检查并同步
     steps:
       - name: Checkout fork
         uses: actions/checkout@v4
         with:
           ref: next
+          # 必须是 0：merge 需要与大仓共享完整历史
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -31,85 +46,135 @@ jobs:
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config advice.detachedHead false
 
       - name: Add upstream remote
         run: |
-          git remote add upstream https://github.com/fxfall/ZWRT.git || true
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/fxfall/ZWRT.git
           git remote -v
 
-      - name: Fetch upstream
+      - name: Repair shallow runner (self-heal)
         run: |
-          git fetch upstream next --depth=1 --no-tags
+          # 上一版 workflow 可能把仓库历史压扁过；存在 .git/shallow 就先补全，
+          # 否则后面的 merge 仍会 "unrelated histories"。
+          if [ -f .git/shallow ]; then
+            echo "检测到 .git/shallow，执行 unshallow 自愈"
+            git fetch --unshallow upstream \
+              '+refs/heads/next:refs/remotes/upstream/next' --no-tags
+          else
+            echo "历史完整，无需 unshallow"
+          fi
+
+      - name: Fetch upstream next
+        run: |
+          # 关键: 绝不带 --depth。只映射 next 一支，省流量但保留祖先链。
+          git fetch --prune upstream \
+            '+refs/heads/next:refs/remotes/upstream/next' --no-tags
           echo "=== upstream head ==="
           git log -1 --format='%H %ci %s' upstream/next
           echo "=== local head ==="
           git log -1 --format='%H %ci %s' HEAD
+          echo "=== merge-base ==="
+          git merge-base upstream/next HEAD || echo "(none)"
 
       - name: Check if update needed
         id: check
         run: |
           UPSTREAM=$(git rev-parse upstream/next)
           LOCAL=$(git rev-parse HEAD)
-          echo "upstream=$UPSTREAM"
-          echo "local=$LOCAL"
-          # 检查本地是否已经包含上游最新提交
+          echo "upstream=$UPSTREAM" >> "$GITHUB_OUTPUT"
+          echo "local=$LOCAL"    >> "$GITHUB_OUTPUT"
           if git merge-base --is-ancestor "$UPSTREAM" HEAD; then
-            echo "needed=false" >> $GITHUB_OUTPUT
-            echo "已是最新，无需同步"
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "已包含上游最新提交，无需同步"
           else
-            echo "needed=true" >> $GITHUB_OUTPUT
+            echo "needed=true" >> "$GITHUB_OUTPUT"
             echo "发现上游新提交，需要同步"
           fi
-          echo "upstream_sha=$UPSTREAM" >> $GITHUB_OUTPUT
 
       - name: Merge upstream
-        if: steps.check.outputs.needed == 'true' || github.event.inputs.force == 'true'
+        if: steps.check.outputs.needed == 'true' || inputs.force
         run: |
           set -o pipefail
-          # 用 merge 而不是 rebase，保留 fork 本地的 workflow 提交
-          if git merge --no-edit upstream/next; then
+
+          if git merge --no-edit -m "Merge upstream fxfall/ZWRT:next" upstream/next; then
             echo "MERGE_OK"
-          else
-            echo "=== 合并冲突，列出冲突文件 ==="
-            git status --short
-            echo ""
-            echo "=== 冲突处理策略 ==="
-            # 对于 fork 特有的 workflow 文件，保留本地版本
-            for f in .github/workflows/build-g7615-only.yml .github/workflows/build-g7615-next.yml; do
-              if git ls-files -u -- "$f" | grep -q .; then
-                echo "保留本地版本: $f"
-                git checkout --ours -- "$f" 2>/dev/null || true
-                git add "$f" 2>/dev/null || true
-              fi
-            done
-            # 其余冲突：优先上游
-            git diff --name-only --diff-filter=U | while read -r f; do
-              echo "采用上游版本: $f"
-              git checkout --theirs -- "$f" 2>/dev/null || true
-              git add "$f" 2>/dev/null || true
-            done
-            if git diff --name-only --diff-filter=U | grep -q .; then
-              echo "仍有未解决冲突，中止"
-              git merge --abort
-              exit 1
-            fi
-            git commit --no-edit
-            echo "MERGE_RESOLVED"
+            exit 0
           fi
 
+          echo "=== 合并冲突，列出冲突文件 ==="
+          git status --short
+
+          # 冲突策略:
+          #   1) fork 独有的 workflow 保留本地版本（含 sync-upstream.yml 自身）
+          #   2) 其余文件一律取上游，保证核心内核/驱动与上游一致
+          #   3) 任何无法自动解决的冲突 => abort，绝不提交半成品
+          KEEP_OURS='.github/workflows/sync-upstream.yml
+          .github/workflows/build-g7615-only.yml
+          .github/workflows/build-g7615-next.yml'
+
+          for f in $KEEP_OURS; do
+            if git ls-files -u -- "$f" | grep -q .; then
+              echo "保留本地版本: $f"
+              git checkout --ours -- "$f" && git add -- "$f"
+            fi
+          done
+
+          CONFLICTS=$(git diff --name-only --diff-filter=U)
+          for f in $CONFLICTS; do
+            echo "采用上游版本: $f"
+            if git checkout --theirs -- "$f" 2>/dev/null; then
+              git add -- "$f"
+            else
+              # add/add、delete/modify 等无法用 --theirs 解的情况
+              if git cat-file -e "upstream/next:$f" 2>/dev/null; then
+                git show "upstream/next:$f" > "$f" && git add -- "$f"
+              else
+                git rm -f -- "$f"
+              fi
+            fi
+          done
+
+          REMAIN=$(git diff --name-only --diff-filter=U)
+          if [ -n "$REMAIN" ]; then
+            echo "仍有未解决冲突，中止本次同步（不提交）:"
+            echo "$REMAIN"
+            git merge --abort
+            exit 1
+          fi
+
+          git commit --no-edit
+          echo "MERGE_RESOLVED"
+
       - name: Push to fork
-        if: steps.check.outputs.needed == 'true' || github.event.inputs.force == 'true'
+        if: steps.check.outputs.needed == 'true' || inputs.force
         run: |
           git push origin next
           echo "=== 已推送到 FJHOU/ZWRT:next ==="
           git log -1 --format='%H %ci %s'
 
+      - name: Verify upstream fully contained
+        if: steps.check.outputs.needed == 'true' || inputs.force
+        run: |
+          git fetch --quiet upstream '+refs/heads/next:refs/remotes/upstream/next' --no-tags
+          if git merge-base --is-ancestor upstream/next HEAD; then
+            echo "[OK] 同步后上游 next 已完全包含于本 fork"
+          else
+            echo "[FAIL] 同步后仍未包含上游 next"
+            exit 1
+          fi
+
       - name: Summary
+        if: always()
         run: |
           {
             echo "### 上游同步结果"
             echo ""
-            echo "- 上游 HEAD: \`${{ steps.check.outputs.upstream_sha }}\`"
-            echo "- 需要同步: ${{ steps.check.outputs.needed }}"
-            echo "- 结果: ${{ job.status }}"
-          } >> $GITHUB_STEP_SUMMARY
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 上游 HEAD | \`${{ steps.check.outputs.upstream }}\` |"
+            echo "| 同步前本地 HEAD | \`${{ steps.check.outputs.local }}\` |"
+            echo "| 需要同步 | \`${{ steps.check.outputs.needed }}\` |"
+            echo "| 结果 | \`${{ job.status }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
