@@ -1,16 +1,51 @@
 name: Build G7615 only (next)
 
+# 单一机型构建：只产出 ZTE ZXHN G7615，其它机型一律不编。
+#
+# 口径说明（2026-12 重写，结论来自对 target-metadata.pl 生成的真实 Kconfig 实测）
+#
+#   zte/zx279133 的 "Target Profile" choice 里一共 15 个机型：
+#     cmdc_hx5-9salite, skyworth_sk-d840n, skyworth_sk-d849n-cu,
+#     zte_f7005tv3, zte_f7015tv3, zte_f7015uv3b, zte_f7615uv3b,
+#     zte_g7615av5, zte_g7615v2, zte_g7715v5, star_sg350h,
+#     zte_f7005mv3, zte_g7615, zte_zxslc-sr1010, zte_zxslc-sr1010-max
+#
+#   该 choice 带默认项：
+#     default TARGET_zte_zx279133_DEVICE_cmdc_hx5-9salite
+#       if TARGET_zte_zx279133 && !BUILDBOT
+#
+#   ⇒ 只写 CONFIG_TARGET_zte + subtarget 是不够的，默认会去编 HX5-9saLite。
+#     必须显式写 CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615=y 才能锁定 G7615。
+#
+#   旧版失效的行（本次已删，勿再加回）：
+#     CONFIG_TARGET_PER_DEVICE_ROOTFS=n   ← 位于 menu "Target Devices" 内，
+#                                           depends on TARGET_MULTI_PROFILE；
+#                                           单 profile 下该 symbol 不可见，被 defconfig 丢弃
+#     CONFIG_TARGET_KERNEL_PARTSIZE=8     ← depends on USES_BOOT_PART，zte FEATURES 无此项
+#     CONFIG_TARGET_ROOTFS_PARTSIZE=128   ← depends on USES_ROOTFS_PART，同上
+#     `# CONFIG_TARGET_..._DEVICE_<other> is not set`
+#                                          ← 那 4 行只覆盖了 15 个机型里的 4 个，
+#                                            且单 profile 下 TARGET_DEVICE_* 不可见，
+#                                            既无效也不完整，纯噪音
+
 on:
   workflow_dispatch:
     inputs:
       extra_packages:
-        description: 'extra config lines (space separated, optional)'
+        description: '额外 .config 行（空格分隔，可留空）'
         required: false
         default: ''
       ref:
-        description: 'source branch (default: next)'
+        description: '源码分支（默认 next）'
         required: false
         default: 'next'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-g7615-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -30,14 +65,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.ref || 'next' }}
+          ref: ${{ inputs.ref || 'next' }}
           fetch-depth: 1
 
       - name: Show source
         run: |
           git log -1 --format='%H %ci %s'
-          echo "--- device list ---"
-          grep -h "TARGET_DEVICES +=" target/linux/zte/image/*.mk || true
+          echo "--- zte 目标下声明的机型 ---"
+          grep -h 'TARGET_DEVICES +=' target/linux/zte/image/*.mk || true
 
       - name: Install build dependencies
         run: |
@@ -59,9 +94,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: dl
-          key: dl-g7615only-${{ github.sha }}
+          key: dl-g7615-${{ github.sha }}
           restore-keys: |
-            dl-g7615only-
+            dl-g7615-
 
       - name: Update and install feeds
         run: |
@@ -70,60 +105,62 @@ jobs:
 
       - name: Configure - G7615 ONLY
         run: |
-          # 只编译 zte_g7615，显式禁用同 target 下其它机型
+          # 第 3 行是本次的核心：Target Profile choice 默认指向
+          # cmdc_hx5-9salite，不显式写 g7615 就会去编那台机器。
+          # 其余交给 defconfig 默认值。
           printf '%s\n' \
             'CONFIG_TARGET_zte=y' \
             'CONFIG_TARGET_zte_zx279133=y' \
             'CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615=y' \
-            'CONFIG_TARGET_MULTI_PROFILE=n' \
-            'CONFIG_TARGET_PER_DEVICE_ROOTFS=n' \
-            '# --- disable sibling devices ---' \
-            '# CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h is not set' \
-            '# CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3 is not set' \
-            '# CONFIG_TARGET_zte_zx279133_DEVICE_zte_zxslc-sr1010 is not set' \
-            '# CONFIG_TARGET_zte_zx279133_DEVICE_zte_zxslc-sr1010-max is not set' \
-            '# --- images we want ---' \
             'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y' \
             'CONFIG_TARGET_ROOTFS_SQUASHFS=y' \
-            'CONFIG_TARGET_ROOTFS_TARGZ=n' \
-            'CONFIG_TARGET_ROOTFS_EXT4FS=n' \
-            'CONFIG_TARGET_ROOTFS_UBIFS=n' \
-            'CONFIG_TARGET_KERNEL_PARTSIZE=8' \
-            'CONFIG_TARGET_ROOTFS_PARTSIZE=128' \
-            '# --- trim unused to speed up ---' \
             'CONFIG_SIGNED_PACKAGES=n' \
-            'CONFIG_ALL_KMODS=n' \
-            'CONFIG_ALL_NONSHARED=n' \
             > .config
-          if [ -n "${{ github.event.inputs.extra_packages }}" ]; then
-            for kv in ${{ github.event.inputs.extra_packages }}; do echo "$kv" >> .config; done
+
+          if [ -n "${{ inputs.extra_packages }}" ]; then
+            for kv in ${{ inputs.extra_packages }}; do
+              echo "$kv" >> .config
+            done
           fi
+
           make defconfig
 
-      - name: Verify only G7615 selected
+      - name: Verify G7615 is the only selected device (hard fail)
         run: |
-          echo "=== selected devices ==="
-          grep -E '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y' .config || echo "(none)"
-          echo ""
-          echo "=== expected: zte_g7615 only ==="
-          DEV=$(grep -cE '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y' .config)
+          set -e
+          echo "=== selected devices in zte/zx279133 ==="
+          grep -E '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y' .config || true
+          echo
+
+          DEV=$(grep -cE '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y' .config || true)
           if [ "$DEV" -ne 1 ]; then
-            echo "WARNING: $DEV devices selected, expected 1"
-          else
-            echo "OK: exactly 1 device selected"
+            echo "::error::expected exactly 1 device, got $DEV"
+            exit 1
           fi
-          echo ""
+
+          if ! grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615=y$' .config; then
+            echo "::error::the single selected device is not zte_g7615"
+            exit 1
+          fi
+
+          if grep -q '^CONFIG_TARGET_MULTI_PROFILE=y' .config; then
+            echo "::error::TARGET_MULTI_PROFILE is enabled; this build must stay single-profile"
+            exit 1
+          fi
+
+          echo "OK: zte_g7615 是唯一选中的机型，MULTI_PROFILE 未启用"
+          echo
           echo "=== image formats ==="
           grep -E 'CONFIG_TARGET_ROOTFS_(INITRAMFS|SQUASHFS|TARGZ|EXT4FS|UBIFS)' .config || true
-          echo ""
-          echo "=== packages count ==="
-          grep -cE '^CONFIG_PACKAGE_.*=y' .config || true
+          echo
+          echo "=== 关键包装备 ==="
+          grep -E 'DEVICE_zte_g7615|kmod-zte-npu|kmod-zte-fnoffload|zte-core|kmod-zte-npu-pon|zte-pon-tools' .config || true
 
       - name: Diffconfig
         run: |
           ./scripts/diffconfig.sh > /tmp/diffconfig.txt 2>&1 || true
-          echo "=== diffconfig (first 120 lines) ==="
-          head -120 /tmp/diffconfig.txt
+          echo "=== diffconfig ==="
+          cat /tmp/diffconfig.txt
 
       - name: Download sources
         run: make download -j8 || make download -j4
@@ -139,9 +176,79 @@ jobs:
         run: |
           echo "=== output dir ==="
           ls -lh bin/targets/zte/zx279133/ 2>/dev/null || echo "(no output dir)"
-          echo ""
+          echo
           echo "=== last errors ==="
           grep -iE '^make.*Error|error:|ERROR:|failed' /tmp/build.log 2>/dev/null | tail -n 80 || true
+
+      - name: Assert only G7615 artifacts were produced
+        if: always()
+        run: |
+          set -e
+          DIR=bin/targets/zte/zx279133
+          if [ ! -d "$DIR" ]; then
+            echo "::error::$DIR 不存在，构建没有产出"
+            exit 1
+          fi
+
+          echo "=== 全部产物 ==="
+          ls -lh "$DIR"
+
+          # 除 g7615 之外的机型产物必须为 0
+          OTHERS=$(find "$DIR" -maxdepth 1 -type f \
+                     \( -name '*.bin' -o -name '*.itb' -o -name '*.tar.gz' \) \
+                     ! -name '*zte_g7615*' | wc -l)
+          if [ "$OTHERS" -ne 0 ]; then
+            echo "::error::发现 $OTHERS 个非 G7615 的镜像产物"
+            find "$DIR" -maxdepth 1 -type f \
+              \( -name '*.bin' -o -name '*.itb' -o -name '*.tar.gz' \) \
+              ! -name '*zte_g7615*'
+            exit 1
+          fi
+
+          if ! ls "$DIR"/*zte_g7615* >/dev/null 2>&1; then
+            echo "::error::没有找到任何 zte_g7615 产物"
+            exit 1
+          fi
+          echo "OK: 产物只有 G7615"
+
+      - name: Assert kernel fits the 8 MiB slot
+        if: always()
+        run: |
+          set -e
+          DIR=bin/targets/zte/zx279133
+          IMG=$(ls "$DIR"/*zte_g7615*sysupgrade.bin 2>/dev/null | head -1)
+          if [ -z "$IMG" ]; then
+            echo "sysupgrade.bin 不存在，跳过内核体积检查"
+            exit 0
+          fi
+
+          WORK=$(mktemp -d)
+          # sysupgrade.bin 是未压缩 tar；万一以后改成 gz，也兜一下
+          if ! tar -xf "$IMG" -C "$WORK" 2>/dev/null; then
+            tar -xzf "$IMG" -C "$WORK"
+          fi
+
+          K=$(find "$WORK" -type f -name kernel | head -1)
+          if [ -z "$K" ]; then
+            echo "::error::sysupgrade tar 里找不到 kernel"
+            exit 1
+          fi
+
+          KSZ=$(wc -c < "$K")
+          PART=$((8 * 1024 * 1024))        # partition@7700000 = 8 MiB
+          EBSZ=$((128 * 1024))             # MLC erase block
+          USABLE=$((PART - 2 * EBSZ))      # 预留 2 个坏块
+
+          echo "kernel 大小 : $KSZ bytes"
+          echo "分区大小    : $PART bytes (8 MiB)"
+          echo "可用上限    : $USABLE bytes (预留 2 x 128 KiB 坏块)"
+          echo "余量        : $((USABLE - KSZ)) bytes"
+
+          if [ "$KSZ" -gt "$USABLE" ]; then
+            echo "::error::kernel $KSZ bytes 超过可用上限 $USABLE bytes，刷机会截断"
+            exit 1
+          fi
+          echo "OK: kernel 放得进 8 MiB 槽位"
 
       - name: Upload G7615 images
         if: always()
