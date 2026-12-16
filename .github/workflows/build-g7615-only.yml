@@ -28,6 +28,19 @@ name: Build G7615 only (next)
 #                                            且单 profile 下 TARGET_DEVICE_* 不可见，
 #                                            既无效也不完整，纯噪音
 
+#
+# Release 与 fwupdate 在线升级（2026-12-16 增加）：
+#   - 触发 workflow_dispatch 且构建成功即可发布到本仓库 GitHub Releases（contents: write）。
+#     release_tag 留空时自动生成 zwrt-g7615-<上海日期>-<短SHA>；同名 tag 已存在则报错，不覆盖旧产物。
+#     prerelease=true 只发预发布，fwupdate 读取的 /releases/latest 不会选中它。
+#   - 固件内置 fwupdate + luci-app-fwupdate，默认检查仓库改写为 ${GITHUB_REPOSITORY}（FJHOU/ZWRT）。
+#   - Checkout 改为 fetch-depth: 0：只有完整 git 历史，scripts/getver.sh 才算出 r<N>-<hash>
+#     版本号（N 从 ee53a240..HEAD 计数）；浅克隆会退化成 r0-<短哈希>，fwupdate 只会判成
+#     different 而不会提示 available。
+#   - fwupdate 只认 *-r<N>-<hash>.bin 命名的资产，所以发布时把 squashfs-sysupgrade 镜像额外
+#     复制为 ...-squashfs-sysupgrade-r<N>-<hash>.bin（逐字节相同，版本取解析后的规范形式，
+#     规避 GitHub 对资产名中 '+' 的规整）；原始文件与 sha256sums 不动。
+#
 on:
   workflow_dispatch:
     inputs:
@@ -39,9 +52,18 @@ on:
         description: '源码分支（默认 next）'
         required: false
         default: 'next'
+      release_tag:
+        description: 'Release tag（留空自动生成 zwrt-g7615-<上海日期>-<短SHA>；已存在则报错）'
+        required: false
+        default: ''
+      prerelease:
+        description: '标记为预发布（预发布不会成为 fwupdate 检查的 latest release）'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-g7615-${{ github.ref }}
@@ -66,13 +88,27 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || 'next' }}
-          fetch-depth: 1
+          # 必须完整历史：scripts/getver.sh 用 git rev-list ee53a240..HEAD 计数生成 r<N>-<hash>
+          fetch-depth: 0
 
       - name: Show source
         run: |
           git log -1 --format='%H %ci %s'
           echo "--- zte 目标下声明的机型 ---"
           grep -h 'TARGET_DEVICES +=' target/linux/zte/image/*.mk || true
+
+      - name: Point fwupdate at this repository
+        run: |
+          set -e
+          CFG=package/utils/fwupdate/files/fwupdate.config
+          test -f "$CFG"
+          echo "=== fwupdate default config (before) ==="
+          cat "$CFG"
+          # 上游默认 option repo 'cnjn/immortalwrt'，改成本仓库，路由器开箱即检查 FJHOU/ZWRT 的 Releases
+          sed -i -E "s|^([[:space:]]*option repo[[:space:]]+).*|\1'${GITHUB_REPOSITORY}'|" "$CFG"
+          echo "=== fwupdate default config (after) ==="
+          cat "$CFG"
+          grep -q "^[[:space:]]*option repo '${GITHUB_REPOSITORY}'$" "$CFG"
 
       - name: Install build dependencies
         run: |
@@ -115,6 +151,8 @@ jobs:
             'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y' \
             'CONFIG_TARGET_ROOTFS_SQUASHFS=y' \
             'CONFIG_SIGNED_PACKAGES=n' \
+            'CONFIG_PACKAGE_fwupdate=y' \
+            'CONFIG_PACKAGE_luci-app-fwupdate=y' \
             > .config
 
           if [ -n "${{ inputs.extra_packages }}" ]; then
@@ -124,6 +162,15 @@ jobs:
           fi
 
           make defconfig
+
+          echo "=== fwupdate OTA packages ==="
+          # 只硬性断言显式选择的 luci-app-fwupdate；fwupdate / curl 等由 DEPENDS 自动拉起，
+          # 不保证写入 .config，最终以固件 manifest 断言为准（见 Prepare release 步骤）。
+          if ! grep -q '^CONFIG_PACKAGE_luci-app-fwupdate=y$' .config; then
+            echo "::error::CONFIG_PACKAGE_luci-app-fwupdate 未在 .config 中生效（检查 feeds 或包名）"
+            exit 1
+          fi
+          grep -E '^(# )?CONFIG_PACKAGE_(luci-app-fwupdate|fwupdate)(=| is not set)' .config || true
 
       - name: Verify G7615 is the only selected device (hard fail)
         run: |
@@ -166,6 +213,7 @@ jobs:
         run: make download -j8 || make download -j4
 
       - name: Build firmware
+        id: build
         run: |
           set -o pipefail
           make -j$(nproc) -k V=s 2>&1 | tee /tmp/build.log | tail -n 400
@@ -270,3 +318,142 @@ jobs:
             /tmp/build.log
             /tmp/diffconfig.txt
           if-no-files-found: warn
+
+      - name: Prepare release metadata and OTA asset
+        id: relmeta
+        if: success() && steps.build.outcome == 'success'
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          DIR=bin/targets/zte/zx279133
+
+          # 1) 版本号取自构建产物 profiles.json 的 version_code（即固件内 DISTRIB_REVISION）
+          REV=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version_code"])' "$DIR/profiles.json")
+          echo "fwupdate revision: $REV"
+          if ! echo "$REV" | grep -Eq '^r[0-9]+(\+[0-9]+)?-[0-9a-f]+$'; then
+            echo "::error::version_code 格式不符合 fwupdate 约定: $REV"
+            exit 1
+          fi
+          COUNT=$(echo "$REV" | sed -E 's/^r([0-9]+)(\+([0-9]+))?-.*/\1 \3/' | awk '{print $1 + $2}')
+          echo "fwupdate revision count: $COUNT"
+          if [ "$COUNT" -le 0 ]; then
+            echo "::error::revision count 为 $COUNT，说明 git 历史不完整；Checkout 必须保持 fetch-depth: 0"
+            exit 1
+          fi
+
+          # 2) 确认 OTA 软件包真的进了固件清单
+          MANIFEST=$(ls "$DIR"/*.manifest)
+          for pkg in fwupdate luci-app-fwupdate curl; do
+            if ! grep -q "^${pkg} - " "$MANIFEST"; then
+              echo "::error::固件清单缺少 ${pkg}，拒绝发布不可 OTA 的固件"
+              exit 1
+            fi
+          done
+          grep -E '^(fwupdate|luci-app-fwupdate|curl|ucode) - ' "$MANIFEST"
+
+          # 3) 收集全部顶层产物（原始文件名与 sha256sums 保持不变）
+          rm -rf release-assets
+          mkdir -p release-assets
+          find "$DIR" -maxdepth 1 -type f -exec cp -v {} release-assets/ \;
+
+          # 4) 额外生成 fwupdate 约定的 *-r<count>-<hash>.bin 命名（内容逐字节相同）
+          #    注意：GitHub Release 资产名会把 '+' 规整掉，所以不能直接用固件里的
+          #    r0+N-hash；这里用 fwupdate 解析后等价的规范形式 r<count>-<hash>。
+          #    fwupdate 对运行中固件的 r0+N-hash 求值同样是 count=N，两边可比。
+          SYS_MATCHES=$(ls "$DIR"/*-squashfs-sysupgrade.bin)
+          SYS_COUNT=$(printf '%s\n' "$SYS_MATCHES" | wc -l)
+          if [ "$SYS_COUNT" -ne 1 ]; then
+            echo "::error::期望恰好 1 个 *-squashfs-sysupgrade.bin，实际 ${SYS_COUNT} 个"
+            printf '%s\n' "$SYS_MATCHES"
+            exit 1
+          fi
+          SYS="$SYS_MATCHES"
+          OTA_REV="r${COUNT}-${REV##*-}"
+          OTA_NAME="$(basename "${SYS%.bin}")-${OTA_REV}.bin"
+          cp -v "$SYS" "release-assets/$OTA_NAME"
+          cmp "$SYS" "release-assets/$OTA_NAME"
+
+          # 5) 计算 tag：留空则按上海日期 + 提交短哈希自动生成
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="zwrt-g7615-$(TZ=Asia/Shanghai date +%Y%m%d)-$(git rev-parse --short=7 HEAD)"
+          fi
+          if ! git check-ref-format "refs/tags/$TAG"; then
+            echo "::error::非法 tag 名: $TAG"
+            exit 1
+          fi
+          echo "release tag: $TAG"
+
+          echo "revision=${REV}" >> "$GITHUB_OUTPUT"
+          echo "count=${COUNT}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ota_rev=${OTA_REV}" >> "$GITHUB_OUTPUT"
+          echo "ota_asset=${OTA_NAME}" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "=== release-assets ==="
+            ls -lh release-assets/
+            echo
+            echo "=== sha256 ==="
+            sha256sum release-assets/*
+          } | tee /tmp/release-assets.txt
+
+      - name: Publish GitHub Release
+        if: success() && steps.build.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.relmeta.outputs.tag }}
+          REV: ${{ steps.relmeta.outputs.revision }}
+          COUNT: ${{ steps.relmeta.outputs.count }}
+          OTA_REV: ${{ steps.relmeta.outputs.ota_rev }}
+          OTA_ASSET: ${{ steps.relmeta.outputs.ota_asset }}
+          COMMIT: ${{ steps.relmeta.outputs.commit }}
+          PRERELEASE: ${{ inputs.prerelease || false }}
+          SOURCE_REF: ${{ inputs.ref || 'next' }}
+          SOURCE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          echo "=== target commit ==="
+          git cat-file -t "$COMMIT"
+          git log -1 --format='%H %ci %s' "$COMMIT"
+
+          # tag / Release 已存在时直接失败，绝不覆盖历史发布；要重发请传新的 release_tag
+          if gh api "repos/${SOURCE_REPO}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::tag ${TAG} 已存在；请在本次触发时填写新的 release_tag"
+            exit 1
+          fi
+
+          NOTES=release-notes.md
+          {
+            echo "## ZWRT G7615 自动构建"
+            echo
+            echo "- **设备**: ZTE ZXHN G7615（target \`zte/zx279133\`，仅此机型）"
+            echo "- **源码**: \`${SOURCE_REPO}@${SOURCE_REF}\` @ \`${COMMIT}\`"
+            echo "- **fwupdate 版本号**: \`${REV}\`（提交计数 ${COUNT}）"
+            echo "- **触发**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "- **fwupdate 检查仓库**: \`${SOURCE_REPO}\`"
+            echo
+            echo "### 资产说明"
+            echo
+            echo "- 原始产物：sysupgrade / initramfs / manifest / sha256sums / profiles.json 等，文件名与 \`sha256sums\` 一一对应。"
+            echo "- \`${OTA_ASSET}\`：与 squashfs-sysupgrade 镜像逐字节相同，仅文件名按 fwupdate 规则追加规范版本 \`-${OTA_REV}\`（固件内报告的版本为 \`${REV}\`，提交计数同为 ${COUNT}），供 LuCI 的固件在线升级（fwupdate）识别与校验。"
+            echo
+            echo "### 刷机 / 升级前必读"
+            echo
+            echo "- G7615 为 ZX279132 Syzygy 双 UBI 布局：原厂 U-Boot 2016.01 的机器不能直接 sysupgrade，需先刷入 Syzygy U-Boot（见上游 docs/ttl-flash-g7615.md）。"
+            echo "- 已在运行内置 fwupdate 的 ZWRT 上：LuCI → 系统 → 固件更新 → 检查更新 → 下载并安装；无需手动改仓库地址。"
+            echo "- fwupdate 仅比较 \`/releases/latest\`（预发布不会下发）；下载后按 GitHub 资产 SHA-256 与 \`sysupgrade --test\` 校验，仍需人工确认才会刷写。"
+          } > "$NOTES"
+
+          ARGS=(release create "$TAG" release-assets/* --target "$COMMIT" --title "ZWRT G7615 ${TAG}" --notes-file "$NOTES")
+          if [ "${PRERELEASE}" = "true" ]; then
+            ARGS+=(--prerelease)
+          else
+            ARGS+=(--latest)
+          fi
+          gh "${ARGS[@]}"
+          echo "=== release created ==="
+          gh api "repos/${SOURCE_REPO}/releases/tags/${TAG}" --jq '{tag:.tag_name,name:.name,prerelease:.prerelease,draft:.draft,url:.html_url,assets:[.assets[]|{name:.name,size:.size,digest:.digest}]}'
