@@ -153,6 +153,11 @@ jobs:
             'CONFIG_SIGNED_PACKAGES=n' \
             'CONFIG_PACKAGE_fwupdate=y' \
             'CONFIG_PACKAGE_luci-app-fwupdate=y' \
+            'CONFIG_PACKAGE_luci-i18n-ddns-go-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-i18n-msd_lite-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-i18n-omcproxy-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-i18n-smartdns-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-i18n-usb-printer-zh-cn=y' \
             > .config
 
           if [ -n "${{ inputs.extra_packages }}" ]; then
@@ -171,6 +176,15 @@ jobs:
             exit 1
           fi
           grep -E '^(# )?CONFIG_PACKAGE_(luci-app-fwupdate|fwupdate)(=| is not set)' .config || true
+
+          echo "=== LuCI zh-cn i18n packages ==="
+          for pkg in luci-i18n-ddns-go-zh-cn luci-i18n-msd_lite-zh-cn luci-i18n-omcproxy-zh-cn luci-i18n-smartdns-zh-cn luci-i18n-usb-printer-zh-cn; do
+            if ! grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
+              echo "::error::CONFIG_PACKAGE_${pkg} 未在 .config 中生效（检查 feeds 或包名）"
+              exit 1
+            fi
+            echo "OK: CONFIG_PACKAGE_${pkg}=y"
+          done
 
       - name: Verify G7615 is the only selected device (hard fail)
         run: |
