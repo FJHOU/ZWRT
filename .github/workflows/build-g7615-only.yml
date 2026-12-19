@@ -141,11 +141,14 @@ jobs:
             '# CONFIG_PACKAGE_cpufreq is not set' \
             '# CONFIG_PACKAGE_luci-app-cpufreq is not set' \
             '# CONFIG_PACKAGE_luci-i18n-cpufreq-zh-cn is not set' \
-            'CONFIG_PACKAGE_luci-i18n-ddns-go-zh-cn=y' \
-            'CONFIG_PACKAGE_luci-i18n-msd_lite-zh-cn=y' \
-            'CONFIG_PACKAGE_luci-i18n-omcproxy-zh-cn=y' \
-            'CONFIG_PACKAGE_luci-i18n-smartdns-zh-cn=y' \
-            'CONFIG_PACKAGE_luci-i18n-usb-printer-zh-cn=y' \
+            'CONFIG_LUCI_LANG_zh_Hans=y' \
+            'CONFIG_PACKAGE_luci-app-ddns-go=y' \
+            'CONFIG_PACKAGE_luci-app-msd_lite=y' \
+            'CONFIG_PACKAGE_luci-app-omcproxy=y' \
+            'CONFIG_PACKAGE_luci-app-smartdns=y' \
+            'CONFIG_PACKAGE_luci-app-usb-printer=y' \
+            '# luci-i18n-*-zh-cn 是 HIDDEN 包，不能直接写 =y；' \
+            '# 选中主应用 + CONFIG_LUCI_LANG_zh_Hans=y 后由 defconfig 默认拉起' \
             > .config
 
           if [ -n "${{ inputs.extra_packages }}" ]; then
@@ -168,6 +171,8 @@ jobs:
           done
 
           echo "=== LuCI zh-cn i18n packages ==="
+          # 这 5 个语言包是 HIDDEN 包：由已选中的主应用 + LUCI_LANG_zh_Hans 默认拉起，
+          # 必须确认 make defconfig 后确实为 =y。
           for pkg in luci-i18n-ddns-go-zh-cn luci-i18n-msd_lite-zh-cn luci-i18n-omcproxy-zh-cn luci-i18n-smartdns-zh-cn luci-i18n-usb-printer-zh-cn; do
             if ! grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
               echo "::error::CONFIG_PACKAGE_${pkg} 未在 .config 中生效（检查 feeds 或包名）"
