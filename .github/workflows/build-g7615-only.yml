@@ -151,8 +151,13 @@ jobs:
             'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y' \
             'CONFIG_TARGET_ROOTFS_SQUASHFS=y' \
             'CONFIG_SIGNED_PACKAGES=n' \
-            'CONFIG_PACKAGE_fwupdate=y' \
-            'CONFIG_PACKAGE_luci-app-fwupdate=y' \
+            '# CONFIG_PACKAGE_fwupdate is not set' \
+            '# CONFIG_PACKAGE_luci-app-fwupdate is not set' \
+            'CONFIG_PACKAGE_luci-i18n-ddns-go-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-i18n-msd_lite-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-i18n-omcproxy-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-i18n-smartdns-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-i18n-usb-printer-zh-cn=y' \
             > .config
 
           if [ -n "${{ inputs.extra_packages }}" ]; then
@@ -163,14 +168,19 @@ jobs:
 
           make defconfig
 
-          echo "=== fwupdate OTA packages ==="
-          # 只硬性断言显式选择的 luci-app-fwupdate；fwupdate / curl 等由 DEPENDS 自动拉起，
-          # 不保证写入 .config，最终以固件 manifest 断言为准（见 Prepare release 步骤）。
-          if ! grep -q '^CONFIG_PACKAGE_luci-app-fwupdate=y$' .config; then
-            echo "::error::CONFIG_PACKAGE_luci-app-fwupdate 未在 .config 中生效（检查 feeds 或包名）"
+          echo "=== custom i18n packages ==="
+          # 本分支（G7615 定制固件）：编入 5 个中文翻译包，同时确认 fwupdate / cpufreq 页面已移除。
+          for pkg in luci-i18n-ddns-go-zh-cn luci-i18n-msd_lite-zh-cn luci-i18n-omcproxy-zh-cn luci-i18n-smartdns-zh-cn luci-i18n-usb-printer-zh-cn; do
+            if ! grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
+              echo "::error::CONFIG_PACKAGE_${pkg} 未在 .config 中生效（检查 feeds、依赖或包名）"
+              exit 1
+            fi
+          done
+          if grep -Eq '^CONFIG_PACKAGE_(fwupdate|luci-app-fwupdate|luci-app-cpufreq)=y$' .config; then
+            echo "::error::fwupdate / luci-app-cpufreq 应已从固件移除，但仍在 .config 中被选中"
             exit 1
           fi
-          grep -E '^(# )?CONFIG_PACKAGE_(luci-app-fwupdate|fwupdate)(=| is not set)' .config || true
+          grep -E '^(# )?CONFIG_PACKAGE_(luci-i18n-ddns-go-zh-cn|luci-i18n-msd_lite-zh-cn|luci-i18n-omcproxy-zh-cn|luci-i18n-smartdns-zh-cn|luci-i18n-usb-printer-zh-cn|fwupdate|luci-app-fwupdate|luci-app-cpufreq)(=| is not set)' .config || true
 
       - name: Verify G7615 is the only selected device (hard fail)
         run: |
@@ -342,15 +352,21 @@ jobs:
             exit 1
           fi
 
-          # 2) 确认 OTA 软件包真的进了固件清单
+          # 2) 校对本定制分支固件清单：必须包含 5 个中文包，且不应含已移除的页面包
           MANIFEST=$(ls "$DIR"/*.manifest)
-          for pkg in fwupdate luci-app-fwupdate curl; do
+          for pkg in luci-i18n-ddns-go-zh-cn luci-i18n-msd_lite-zh-cn luci-i18n-omcproxy-zh-cn luci-i18n-smartdns-zh-cn luci-i18n-usb-printer-zh-cn; do
             if ! grep -q "^${pkg} - " "$MANIFEST"; then
-              echo "::error::固件清单缺少 ${pkg}，拒绝发布不可 OTA 的固件"
+              echo "::error::固件清单缺少 ${pkg}"
               exit 1
             fi
           done
-          grep -E '^(fwupdate|luci-app-fwupdate|curl|ucode) - ' "$MANIFEST"
+          for pkg in fwupdate luci-app-fwupdate luci-app-cpufreq; do
+            if grep -q "^${pkg} - " "$MANIFEST"; then
+              echo "::error::固件清单不应包含 ${pkg}"
+              exit 1
+            fi
+          done
+          grep -E '^(luci-i18n-(ddns-go|msd_lite|omcproxy|smartdns|usb-printer)-zh-cn|fwupdate|luci-app-fwupdate|luci-app-cpufreq) - ' "$MANIFEST" || true
 
           # 3) 收集全部顶层产物（原始文件名与 sha256sums 保持不变）
           rm -rf release-assets
