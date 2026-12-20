@@ -11,6 +11,7 @@
 #      and add a matching board_name case in base-files/etc/board.d/02_network.
 
 ZX279131_ONU_COMMON_PACKAGES := \
+	-luci -luci-light \
 	kmod-zx279131-pon \
 	zx279131-pon-tools \
 	luci-app-zx279131-pon \
@@ -26,8 +27,10 @@ ZX279131_ONU_COMMON_PACKAGES := \
 	luci-i18n-firewall-zh-cn \
 	luci-app-package-manager \
 	luci-i18n-package-manager-zh-cn \
-	luci-theme-bootstrap \
-	luci-theme-design \
+	luci-theme-maofan \
+	luci-app-maofan \
+	maofan-data \
+	maofan-stun \
 	luci-proto-ipv6 \
 	luci-proto-ppp \
 	ppp \

@@ -147,6 +147,18 @@ jobs:
             'CONFIG_PACKAGE_luci-app-omcproxy=y' \
             'CONFIG_PACKAGE_luci-app-smartdns=y' \
             'CONFIG_PACKAGE_luci-app-usb-printer=y' \
+            'CONFIG_PACKAGE_luci-theme-maofan=y' \
+            'CONFIG_PACKAGE_luci-app-maofan=y' \
+            'CONFIG_PACKAGE_maofan-data=y' \
+            'CONFIG_PACKAGE_maofan-stun=y' \
+            '# CONFIG_PACKAGE_luci is not set' \
+            '# CONFIG_PACKAGE_luci-light is not set' \
+            '# CONFIG_PACKAGE_luci-theme-argon is not set' \
+            '# CONFIG_PACKAGE_luci-theme-bootstrap is not set' \
+            '# CONFIG_PACKAGE_luci-theme-footstrap is not set' \
+            '# CONFIG_PACKAGE_luci-theme-material is not set' \
+            '# CONFIG_PACKAGE_luci-theme-openwrt is not set' \
+            '# CONFIG_PACKAGE_luci-theme-openwrt-2020 is not set' \
             '# luci-i18n-*-zh-cn 是 HIDDEN 包，不能直接写 =y；' \
             '# 选中主应用 + CONFIG_LUCI_LANG_zh_Hans=y 后由 defconfig 默认拉起' \
             > .config
@@ -180,6 +192,15 @@ jobs:
             fi
             echo "OK: CONFIG_PACKAGE_${pkg}=y"
           done
+
+          echo "=== MaoFan only theme ==="
+          for pkg in luci luci-light luci-theme-argon luci-theme-bootstrap luci-theme-design luci-theme-footstrap luci-theme-material luci-theme-openwrt luci-theme-openwrt-2020; do
+            if grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
+              echo "::error::CONFIG_PACKAGE_${pkg} 仍被选中，固件只允许 MaoFan 主题"
+              exit 1
+            fi
+          done
+          grep -q '^CONFIG_PACKAGE_luci-theme-maofan=y$' .config
 
       - name: Verify G7615 is the only selected device (hard fail)
         run: |
@@ -345,6 +366,12 @@ jobs:
               exit 1
             fi
           done
+
+          OTHER_THEMES=$(awk '$1 ~ /^luci-theme-/ && $1 != "luci-theme-maofan" {print $1}' "$MANIFEST")
+          if [ -n "$OTHER_THEMES" ] || ! grep -q '^luci-theme-maofan - ' "$MANIFEST"; then
+            echo "::error::固件必须且只能包含 luci-theme-maofan；其他主题：${OTHER_THEMES:-无}"
+            exit 1
+          fi
 
           # 2) 收集全部顶层产物（原始文件名与 sha256sums 保持不变）
           rm -rf release-assets

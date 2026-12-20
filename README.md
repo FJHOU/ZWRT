@@ -140,7 +140,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 | **原生 PON 管理** | `zte-pon-tools`、`luci-app-zte-pon` | SG350H / HX5-9saLite / F7005MV3 / F7005TV3 / G7615 / G7615AV5 / SK-D849N CU / SK-D840N / SK-D847N / F7615UV3b / F7615MV3 / F7615MV30 / G7615V2 / F7015UV3b / F7015MV3 / G7715V5 | PON O1–O5 状态、光功率 DDM、独立 `zte-pon-calibrate` BOSA 校准、OMCI、SN/MAC 修改与脱敏诊断导出 |
 | **原生 Wi-Fi 驱动** | `kmod-mt7915e`、`kmod-mt7916-firmware`、`wpad-openssl`、`zte-wlan-caldata`（MT7916）；`kmod-ath12k`、`ath12k-firmware-qcn9274`、`wpad-openssl`（QCN6224/QCN9224） | G7615AV5 / SK-D847N / F7615UV3b / F7615MV3 / F7615MV30 / G7615V2 / G7615；G7715V5 / SR7420 | 上游开源 `mac80211/mt76`（`zfp-woe-mtk` + `zfp-l2b-wifi`）与 `ath12k` Wi-Fi 7 驱动、只读 `"wlan"` 校准提取及原生 LuCI 无线管理 |
 | **双槽切换管理** | `zte-fwslot`、`zte-sr1010-shared-overlay`、`luci-app-zte-fwslot` | SR1010（双槽）/ SR7420 | SR1010 原厂/ZWRT 双槽切换与 `Plugin/.owrt` 共享叠加层（`SR1010 Max` 仅保留 `zte-fwslot`）；SR7420 以 A 槽原厂作回退，支持 T1 trial / `bootfail` 两级回退与 `Plugin/.owrt` 共享 overlay |
-| **基础 LuCI 与系统** | `luci-base`、`luci-mod-admin-full`、`luci-app-firewall`、`luci-theme-design`、`luci-theme-bootstrap`、`luci-app-cpufreq`、`autocore`、`firewall4` | 全部机型 | 完整 LuCI Web 管理（默认 Design 主题与中文界面）、防火墙、CPU 调频与硬件流表状态 |
+| **基础 LuCI 与系统** | `luci-base`、`luci-mod-admin-full`、`luci-app-firewall`、`luci-theme-maofan`、`luci-app-maofan`、`maofan-data`、`maofan-stun`、`luci-app-cpufreq`、`autocore`、`firewall4` | 全部机型 | 完整 LuCI Web 管理（默认 MaoFan 主题与中文界面）、MaoFan 仪表盘、防火墙、CPU 调频与硬件流表状态 |
 
 ### 2. 仓库内置可选插件（`make menuconfig` 按需勾选）
 
@@ -153,7 +153,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 | **`mcfast`** | `package/network/services/mcfast` | 基于 eBPF 的组播入口快速转发服务 |
 | **`luci-app-fwupdate`** / `fwupdate` | `package/utils/` | GitHub Releases 固件版本检测与在线升级插件 |
 | **`luci-app-lxc`** | `package/utils/luci-app-lxc` | LXC 容器 Web 管理界面 |
-| **`luci-theme-aerowrt`** | `package/utils/luci-theme-aerowrt` | AeroWRT 主题 |
+| **MaoFan 完整套件** | `package/maofan/` | MaoFan 主题、家庭网络仪表盘、采集服务与 STUN 工具（v1.3.1） |
 
 ---
 

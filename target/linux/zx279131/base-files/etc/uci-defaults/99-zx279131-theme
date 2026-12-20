@@ -1,0 +1,8 @@
+#!/bin/sh
+marker="$(uci -q get luci.main.zx279131_theme)"
+[ "$marker" = maofan-v1 ] && exit 0
+uci -q get luci.themes.Maofan >/dev/null || exit 0
+uci -q set luci.main.mediaurlbase=/luci-static/maofan
+uci -q set luci.main.zx279131_theme=maofan-v1
+uci -q commit luci
+exit 0
