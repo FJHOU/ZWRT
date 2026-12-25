@@ -1,16 +1,16 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mt76
-PKG_RELEASE:=4
+PKG_RELEASE:=7
 
 PKG_LICENSE:=BSD-3-Clause-Clear
 PKG_LICENSE_FILES:=
 
 PKG_SOURCE_URL:=https://github.com/openwrt/mt76
 PKG_SOURCE_PROTO:=git
-PKG_SOURCE_DATE:=2026-03-19
-PKG_SOURCE_VERSION:=39c960c3ada558b4c2e7915772483d3731573d09
-PKG_MIRROR_HASH:=7a9f8ea21eee5324e6638ace627dd305b3650ae6ca86109317d9ee83702140eb
+PKG_SOURCE_DATE:=2026-09-01
+PKG_SOURCE_VERSION:=be5ce7910521492d4a2e4ce7ee3843680a46c047
+PKG_MIRROR_HASH:=d1d0f7588c5b9ceafcac341ce19dd206ed9ec106847e672ab77e48bacb57f81a
 
 PKG_MAINTAINER:=Felix Fietkau <nbd@nbd.name>
 PKG_USE_NINJA:=0
@@ -323,7 +323,7 @@ define KernelPackage/mt7996e
   $(KernelPackage/mt76-default)
   TITLE:=MediaTek MT7996E wireless driver
   DEPENDS+=@PCI_SUPPORT +kmod-mt76-connac +kmod-hwmon-core +@DRIVER_11AX_SUPPORT \
-  	   +@KERNEL_RELAY +@DRIVER_11BE_SUPPORT
+	   +@KERNEL_RELAY +@DRIVER_11BE_SUPPORT +TARGET_zte:kmod-zte-npu
   FILES:= $(PKG_BUILD_DIR)/mt7996/mt7996e.ko
   AUTOLOAD:=$(call AutoProbe,mt7996e)
 endef
@@ -516,6 +516,11 @@ ifdef CONFIG_PACKAGE_kmod-mt7996e
     PKG_MAKE_FLAGS += CONFIG_MT7996_NPU=y
     NOSTDINC_FLAGS += -DCONFIG_MT76_NPU
     NOSTDINC_FLAGS += -DCONFIG_MT7996_NPU
+  endif
+  # ZX279133 WOE adapter; the driver Makefile adds the -D flags only when the
+  # kernel has CONFIG_ZTE_ZX279133_ETH.
+  ifdef CONFIG_TARGET_zte
+    PKG_MAKE_FLAGS += CONFIG_MT7996_ZTE_WOE=y
   endif
 endif
 ifdef CONFIG_PACKAGE_kmod-mt7925-common

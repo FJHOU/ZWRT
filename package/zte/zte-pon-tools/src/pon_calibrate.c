@@ -1058,6 +1058,108 @@ static int program_gn28l95_ascii(int fd, int bus, const char *base_dir,
 	return rc;
 }
 
+/*
+ * Program the CMDC DCMG150 auxiliary GPON BOSA (ZTE ZX279511 / Semtech
+ * GN25L95 class, 1310 nm TX / 1490 nm RX) from its OEM calibration image
+ * `GN25L95_datas/ZX279511.ini`.  This file uses the compact single-index
+ * ASCII form (`A2__0="50"`, `BiasLUT__128="8"`, ...) written by the stock
+ * ZXIC BSP, not the `A2__00__0` two-index UX3361 form.
+ *
+ * The stock DCMG150 GPON success path runs `bobtest_1g
+ * write_all_datas_to_GN25L95`.  Like program_gn28l95_ascii(), the LUT tables
+ * live in the GN25L95 native banks, NOT in UX-style 0x80+ pages:
+ *   [A2]  0x00..0x7a and 0x80..0xff -> Page 0x80 (A2 + live DDM 0x60..0x69)
+ *   [BiasLUT] 0x80..0xe8 -> Page 0x04
+ *   [MODLUT]  0x80..0xe8 -> Page 0x05
+ *   [APDLUT]  0x80..0xe8 -> Page 0x06
+ *   [A2_LUT3] 0x80..0xdc -> Page 0x02
+ * A2 0x7b..0x7f are password/page-select and are never written as data.
+ *
+ * Verified on both boards 2026-12-17: on the GPON receive path (bus0,
+ * calib_bus=0) the 0x81..0x84 pages silently read back 0xff after every
+ * write, while 0x02/0x04/0x05/0x06 accept and retain data (write
+ * "65 99 66" to page 0x06 -> read back "65 99 66").  The stock firmware
+ * keeps APDLUT "65 99 66" at page 0x06 and A2_LUT3 "aa 00 c9" at page 0x02.
+ * The former 0x80+ mapping therefore wrote all four LUTs into dead banks:
+ * apd_lut_head stayed "ff ff ff ff" in the calib state file and the RX
+ * APD/BIAS/MOD tables never took effect -- the reason GPON never saw light.
+ *
+ * After programming, leave the device parked on Page 0x80 so DDM reads
+ * return live analog values.
+ */
+static int program_zx279511_ini(int fd, int bus, const char *ini_path,
+				uint32_t *wrote_out,
+				uint8_t apd_head[4], uint8_t a2_60[10])
+{
+	static const struct {
+		const char *sec;
+		uint8_t page;
+		uint8_t start_reg;
+		uint8_t end_reg;
+	} secs[] = {
+		{ "A2",      0x80U, 0x00U, 0x7aU },
+		{ "A2",      0x80U, 0x80U, 0xffU },
+		{ "BiasLUT", 0x04U, 0x80U, 0xe8U },
+		{ "MODLUT",  0x05U, 0x80U, 0xe8U },
+		{ "APDLUT",  0x06U, 0x80U, 0xe8U },
+		{ "A2_LUT3", 0x02U, 0x80U, 0xdcU },
+	};
+	/* Unlock the 0x51 register writes.  On the GN25L95 native LUT banks
+	 * (pages 0x02/0x04/0x05/0x06) this alone makes them writable; no
+	 * table-write-mode bit is needed (verified by read-back on both boards).
+	 * The old 0x80+ mapping needed a 0xb7 BIT(0) poke, which is gone now. */
+	int rc = bosa_unlock_ff(fd, bus);
+
+	for (size_t i = 0; i < sizeof(secs) / sizeof(secs[0]) && !rc; i++) {
+		uint8_t vals[256];
+		bool pres[256];
+
+		if (load_ini_section_bytes(ini_path, secs[i].sec,
+					   secs[i].start_reg, secs[i].end_reg,
+					   vals, pres) < 0)
+			continue;
+		rc = bosa_select_page(fd, bus, secs[i].page, 5000U);
+		for (int r = secs[i].start_reg; r <= secs[i].end_reg && !rc; r++) {
+			/* 0x7b..0x7e are the unlock password and 0x7f selects the
+			 * register page; OEM bobtest never writes them as data. */
+			if (!pres[r] || (r >= 0x7b && r <= 0x7f))
+				continue;
+			rc = bosa_write_delay(fd, bus, 0x51U, (uint8_t)r,
+					      vals[r], 3000U, wrote_out);
+		}
+		if (!rc && secs[i].page == 0x06U)
+			(void)bosa_read(fd, bus, 0x51U, 0x80U, apd_head, 4U);
+	}
+
+	if (!rc && *wrote_out == 0U) {
+		fprintf(stderr,
+			"zte-pon-calibrate: ZX279511 parsed 0 bytes from %s\n",
+			ini_path);
+		return -ENODATA;
+	}
+
+	/* Release Soft TX Disable (A2h 0x6e BIT(6)) so the 1310 nm laser can
+	 * actually emit once the PON driver asserts gpon-txp-gpios.  Select the
+	 * A2 bank first so 0x6e is the real TX control register, then leave the
+	 * device parked on Page 0x80 (A2) so DDM 0x60..0x69 reads live values. */
+	if (!rc)
+		rc = bosa_select_page(fd, bus, 0x80U, 5000U);
+	if (!rc)
+		rc = ux_soft_tx_toggle(fd, bus);
+	if (!rc) {
+		(void)bosa_select_page(fd, bus, 0x80U, 10000U);
+		(void)bosa_read(fd, bus, 0x51U, 0x60U, a2_60, 10U);
+	}
+	return rc;
+}
+
+/*
+ * UX3326C at 0x60 is the ZX279201 FTTR downstream mini-OLT BOSA, NOT a
+ * GPON uplink BOSA.  Its register image comes from bob_ux3326.bin and is
+ * programmed by zte-fttrd; the PON calibration path deliberately does not
+ * touch it (the former program_ux3326_ini() helpers were removed here).
+ */
+
 static long read_lock_holder_pid(const char *pid_path)
 {
 	FILE *fp = fopen(pid_path, "r");
@@ -1182,12 +1284,13 @@ void zte_pon_calib_lock_release(const char *lock_dir, bool owned)
 static uint8_t detect_requested_pon_mode(void)
 {
 	struct zc_uci_doc doc;
-	uint8_t pon_mode = ZTE_PON_MODE_XGPON;
+	uint8_t pon_mode = zte_default_pon_mode();
 
 	if (zc_uci_load("/etc/config/pon", &doc) == 0) {
 		const struct zc_uci_sec *sec = zc_uci_find_named(&doc, "pon", "main");
-		const char *mode = zc_uci_get(sec, "mode", "xgpon");
-		pon_mode = zte_mode_from_str(mode);
+		const char *mode = zc_uci_get(sec, "mode", NULL);
+		if (mode && mode[0])
+			pon_mode = zte_mode_from_str(mode);
 		zc_uci_free(&doc);
 		return pon_mode;
 	}
@@ -1243,6 +1346,7 @@ enum calib_target_kind {
 	CALIB_TARGET_GN28L97_ASCII,
 	CALIB_TARGET_GN28L96_ASCII,
 	CALIB_TARGET_GN28L95_ASCII,
+	CALIB_TARGET_ZX279511_INI,
 	CALIB_TARGET_BIN,
 };
 
@@ -1334,6 +1438,12 @@ static bool probe_live_bosa_i2c(int bus, int *chip_sel_out, int *mcu_mode_out)
 				    bosa_read(fd, bus, 0x51U, 0x89U, &v, 1U) == 0)
 					mcu = (v & 0x01U) ? 1 : 0;
 			}
+		} else if (memcmp(id, "GN28L96", 7U) == 0) {
+			/* OEM GN28L96.ko::init_module @ 0x29d4..0x2ac8 */
+			sel = 4; /* GN28L96 */
+			if (bosa_select_page(fd, bus, 0x81U, 5000U) == 0 &&
+			    bosa_read(fd, bus, 0x51U, 0x89U, &v, 1U) == 0)
+				mcu = (v & 0x01U) ? 1 : 0;
 		} else if (memcmp(id, "GN28L97", 7U) == 0) {
 			sel = 3; /* GN28L97 */
 			if (bosa_select_page(fd, bus, 0x81U, 5000U) == 0 &&
@@ -1407,6 +1517,32 @@ static bool find_ux_ini_in_mounts(const struct calib_mount *mounts, size_t nmnts
 						 out->src_path, sizeof(out->src_path), NULL)) {
 				out->kind = is_ux3361 ? CALIB_TARGET_UX3361_INI :
 							CALIB_TARGET_UX3360_INI;
+				out->mnt_idx = (int)m;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/* CMDC DCMG150 auxiliary GPON BOSA (ZX279511 / GN25L95 class) calibration
+ * image.  Stock ZXIC firmware keeps it under GN25L95_datas/ as a compact
+ * single-index ASCII ini; also accept the parameter-tags backup layout. */
+static bool find_zx279511_ini_in_mounts(const struct calib_mount *mounts,
+					size_t nmnts, struct calib_target *out)
+{
+	static const char * const cands[] = {
+		"GN25L95_datas/ZX279511.ini",
+		"GN25L95_datas_backup/ZX279511.ini",
+		"ZX279511.ini",
+		"bob_datas/GN25L95_datas/ZX279511.ini",
+	};
+
+	for (size_t m = 0; m < nmnts; m++) {
+		for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+			if (file_exists_nonempty(mounts[m].dir, cands[i],
+						 out->src_path, sizeof(out->src_path), NULL)) {
+				out->kind = CALIB_TARGET_ZX279511_INI;
 				out->mnt_idx = (int)m;
 				return true;
 			}
@@ -1563,6 +1699,43 @@ static void write_calib_state_file(const char *status, const char *chip,
 		fputs(body, stdout);
 }
 
+/*
+ * Align with OEM GN28L96.ko::init_module @ 0x2cb8..0x2ce8:
+ * For EEPROM self-load BOSAs, switch 0x51:0x7f back to the A2 status/DDM page
+ * (0x80 for UX3360/UX3361, 0x00 for Semtech GN28L95/96/97), clear Soft_TX_DIS
+ * (0x51:0x6e BIT(6)) if asserted and wait settle, then read 0x51:0x60..0x69
+ * and persist calib_status=already_calibrated (calib_format=eeprom).
+ */
+static void finish_eeprom_selfload_bosa(int bus, int chip_sel,
+					const char *chip_name,
+					const char *part_idx,
+					const char *part_name,
+					const char *src_disp,
+					const char *req_mode,
+					const uint8_t apd_head[4],
+					uint8_t a2_60[10])
+{
+	uint8_t a2_page = (chip_sel == 0 || chip_sel == 2) ? 0x80U : 0x00U;
+	int efd = bosa_i2c_open(bus);
+
+	if (efd >= 0) {
+		uint8_t reg6e = 0;
+
+		(void)bosa_select_page(efd, bus, a2_page, 5000U);
+		if (bosa_read(efd, bus, 0x51U, 0x6eU, &reg6e, 1U) == 0 &&
+		    (reg6e & 0x40U) != 0U) {
+			(void)bosa_write_delay(efd, bus, 0x51U, 0x6eU,
+					       (uint8_t)(reg6e & ~0x40U),
+					       5000U, NULL);
+		}
+		(void)bosa_read(efd, bus, 0x51U, 0x60U, a2_60, 10U);
+		bosa_i2c_close(efd);
+	}
+	write_calib_state_file("already_calibrated", chip_name, "eeprom",
+			       part_idx, part_name, src_disp, req_mode, false,
+			       bus, 0, apd_head, a2_60, true);
+}
+
 static void mount_all_calib_sources(struct calib_mount mounts[MAX_CALIB_MOUNTS],
 				    size_t *nmnts_out)
 {
@@ -1613,6 +1786,30 @@ static void mount_all_calib_sources(struct calib_mount mounts[MAX_CALIB_MOUNTS],
 			fprintf(stderr,
 				"zte-pon-calibrate: skipping %s (\"%s\"): no valid JFFS2 filesystem found\n",
 				mtd_dev, matched_name);
+			continue;
+		}
+		if (!zte_mtd_jffs2_is_clean(matched_name)) {
+			/* Dirty JFFS2 (e.g. OEM usercfg with non-JFFS2 tail): a kernel
+			 * mount floods dmesg with "Magic bitmask not found"; stage the
+			 * calibration files from userspace instead. */
+			char stage_dir[128];
+
+			snprintf(stage_dir, sizeof(stage_dir),
+				 "/tmp/.zte-pon-calib-mnt-%zu", nmnts);
+			if (zte_stage_jffs2_calib(matched_name, stage_dir) > 0) {
+				snprintf(mounts[nmnts].dir, sizeof(mounts[nmnts].dir),
+					 "%s", stage_dir);
+				snprintf(mounts[nmnts].part_idx, sizeof(mounts[nmnts].part_idx),
+					 "%s", pidx);
+				snprintf(mounts[nmnts].part_name, sizeof(mounts[nmnts].part_name),
+					 "%s", matched_name);
+				mounts[nmnts].staged_tmp = true;
+				nmnts++;
+			} else {
+				fprintf(stderr,
+					"zte-pon-calibrate: skipping %s (\"%s\"): dirty JFFS2, no staged calibration files\n",
+					mtd_dev, matched_name);
+			}
 			continue;
 		}
 		char mnt_dir[128], mtd_source[64], blk_dev[64];
@@ -1740,7 +1937,7 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	int pri_bus = (!zc_root_prefix()[0] && !g_mock_i2c_write) ?
 		      zte_find_pon_i2c_bus() : 0;
 	bool dual_bob_auto = (bus_arg < 0 && gpon_bus >= 0);
-	bool want_aux_gpon = (dual_bob_auto && pon_mode == ZTE_PON_MODE_GPON);
+	bool want_aux_gpon = (dual_bob_auto && zte_mode_uses_aux_bob((int)pon_mode));
 	enum bin_chip_filter bin_filt = !dual_bob_auto ? BIN_CHIP_ANY :
 		(want_aux_gpon ? BIN_CHIP_ONLY_GN25L95 : BIN_CHIP_EXCLUDE_GN25L95);
 
@@ -1768,17 +1965,11 @@ int zte_pon_calibrate_main(int argc, char **argv)
 
 		(void)probe_live_bosa_i2c(bus, &live_chip_sel, &live_mcu_mode);
 		if (live_chip_sel >= 0 && live_mcu_mode == 0) {
-			int efd = bosa_i2c_open(bus);
-
-			if (efd >= 0) {
-				(void)bosa_read(efd, bus, 0x51U, 0x60U, a2_60, 10U);
-				bosa_i2c_close(efd);
-			}
-			write_calib_state_file("already_calibrated",
-					       chip_name_from_sel(live_chip_sel),
-					       "eeprom", "none", "none",
-					       "i2c-eeprom", req_mode, false,
-					       bus, 0, apd_head, a2_60, true);
+			finish_eeprom_selfload_bosa(
+				bus, live_chip_sel,
+				chip_name_from_sel(live_chip_sel),
+				"none", "none", "i2c-eeprom",
+				req_mode, apd_head, a2_60);
 			goto out_cleanup;
 		}
 		fprintf(stderr, "zte-pon-calibrate: no valid JFFS2 calibration MTD partition available\n");
@@ -1845,19 +2036,14 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	}
 
 	if (eeprom_chip) {
-		int efd = bosa_i2c_open(bus);
-		if (efd >= 0) {
-			(void)bosa_read(efd, bus, 0x51U, 0x60U, a2_60, 10U);
-			bosa_i2c_close(efd);
-		}
 		int cm = cfg.cfg_mnt_idx >= 0 ? cfg.cfg_mnt_idx : 0;
-		write_calib_state_file("already_calibrated", eeprom_chip, "eeprom",
-				       mounts[cm].part_idx, mounts[cm].part_name,
-				       format_calib_source_display(
-					       cfg.cfg_path[0] ? cfg.cfg_path : mounts[cm].dir,
-					       mounts[cm].dir),
-				       req_mode, false,
-				       bus, 0, apd_head, a2_60, true);
+		finish_eeprom_selfload_bosa(
+			bus, cfg.chip_sel, eeprom_chip,
+			mounts[cm].part_idx, mounts[cm].part_name,
+			format_calib_source_display(
+				cfg.cfg_path[0] ? cfg.cfg_path : mounts[cm].dir,
+				mounts[cm].dir),
+			req_mode, apd_head, a2_60);
 		goto out_cleanup;
 	}
 
@@ -1877,8 +2063,18 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	tgt.mnt_idx = -1;
 
 	if (want_aux_gpon) {
-		if (!g_mock_i2c_write)
-			(void)find_bin_in_mounts(mounts, nmnts, false, bin_filt, &tgt);
+		/* DCMG150 GPON uplink calibration.  The GPON uplink BOSA is
+		 * ONLY ZX279511 (GN25L95 class) at 0x51 on the primary bus;
+		 * UX3326C at 0x60 on the auxiliary bus is the ZX279201 FTTR
+		 * downstream mini-OLT laser and is calibrated by zte-fttrd
+		 * from bob_ux3326.bin, NOT here.  Load ZX279511.ini (686
+		 * compact ASCII entries) or fall back to the generic
+		 * GN25L95-H95 bin path -- never the UX3326 ini. */
+		if (!g_mock_i2c_write) {
+			if (!find_zx279511_ini_in_mounts(mounts, nmnts, &tgt))
+				(void)find_bin_in_mounts(mounts, nmnts, want_epon,
+							 bin_filt, &tgt);
+		}
 	} else {
 		if (eff_chip_sel == 2)
 			(void)find_ux_ini_in_mounts(mounts, nmnts, true, &tgt);
@@ -1897,8 +2093,7 @@ int zte_pon_calibrate_main(int argc, char **argv)
 			    !find_gn_ascii_in_mounts(mounts, nmnts, 4, &tgt) &&
 			    !find_gn_ascii_in_mounts(mounts, nmnts, 3, &tgt) &&
 			    !find_gn_ascii_in_mounts(mounts, nmnts, 1, &tgt)) {
-				if (!g_mock_i2c_write)
-					(void)find_bin_in_mounts(mounts, nmnts, want_epon, bin_filt, &tgt);
+				(void)find_bin_in_mounts(mounts, nmnts, want_epon, bin_filt, &tgt);
 			}
 		}
 	}
@@ -1914,17 +2109,11 @@ int zte_pon_calibrate_main(int argc, char **argv)
 			(void)probe_live_bosa_i2c(bus, &live_chip_sel, &live_mcu_mode);
 		}
 		if (live_chip_sel >= 0 && live_mcu_mode == 0) {
-			int efd = bosa_i2c_open(bus);
-			if (efd >= 0) {
-				(void)bosa_read(efd, bus, 0x51U, 0x60U, a2_60, 10U);
-				bosa_i2c_close(efd);
-			}
-			write_calib_state_file("already_calibrated",
-					       chip_name_from_sel(live_chip_sel),
-					       "eeprom", mounts[0].part_idx,
-					       mounts[0].part_name, "i2c-eeprom",
-					       req_mode, false,
-					       bus, 0, apd_head, a2_60, true);
+			finish_eeprom_selfload_bosa(
+				bus, live_chip_sel,
+				chip_name_from_sel(live_chip_sel),
+				mounts[0].part_idx, mounts[0].part_name,
+				"i2c-eeprom", req_mode, apd_head, a2_60);
 			goto out_cleanup;
 		}
 		fprintf(stderr,
@@ -1959,15 +2148,23 @@ int zte_pon_calibrate_main(int argc, char **argv)
 		goto out_cleanup;
 	}
 
-	/* 5. INI / ASCII BOSA programming on I2C 0x51 */
-	int fd = bosa_i2c_open(bus);
+	/* 5. INI / ASCII BOSA programming.
+	 * The GPON uplink BOSA is ZX279511 0x51 on the primary i2c-pon bus;
+	 * program it there even though the auxiliary i2c-gpon-bob bus (also
+	 * referenced as zte,gpon-i2c, carrying the FTTR UX3326C) triggered
+	 * the ZX279511.ini routing.  UX3326C itself is owned by zte-fttrd.
+	 */
+	int zx_bus = (want_aux_gpon &&
+		      tgt.kind == CALIB_TARGET_ZX279511_INI) ? pri_bus : bus;
+	int state_bus = zx_bus;
+	int fd = bosa_i2c_open(zx_bus);
 	if (fd < 0) {
 		fprintf(stderr, "zte-pon-calibrate: cannot open /dev/i2c-%d: %s\n",
-			bus, strerror(-fd));
+			zx_bus, strerror(-fd));
 		write_calib_state_file("i2c_unavailable", "unknown", "none",
 				       src_mnt->part_idx, src_mnt->part_name,
 				       src_disp, req_mode, false,
-				       bus, 0, apd_head, a2_60, false);
+				       zx_bus, 0, apd_head, a2_60, false);
 		exit_rc = 1;
 		goto out_cleanup;
 	}
@@ -1988,6 +2185,15 @@ int zte_pon_calibrate_main(int argc, char **argv)
 		chip_used = "GN28L95";
 		fmt_used = "ascii";
 		prc = program_gn28l95_ascii(fd, bus, tgt.src_path, &wrote, apd_head, a2_60);
+	} else if (tgt.kind == CALIB_TARGET_ZX279511_INI) {
+		/* The GPON uplink BOSA is ZX279511 only.  UX3326C on the
+		 * auxiliary bus is the FTTR downstream mini-OLT laser; its
+		 * register image is programmed by zte-fttrd from
+		 * bob_ux3326.bin, never by the PON calibration path. */
+		chip_used = "ZX279511";
+		fmt_used = "ini";
+		prc = program_zx279511_ini(fd, zx_bus, tgt.src_path, &wrote,
+					   apd_head, a2_60);
 	} else if (tgt.kind == CALIB_TARGET_GN28L96_ASCII) {
 		chip_used = "GN28L96";
 		fmt_used = "ascii";
@@ -2005,13 +2211,13 @@ int zte_pon_calibrate_main(int argc, char **argv)
 		write_calib_state_file("already_calibrated", chip_used, fmt_used,
 				       src_mnt->part_idx, src_mnt->part_name,
 				       src_disp, req_mode, false,
-				       bus, wrote, apd_head, a2_60, true);
+				       state_bus, wrote, apd_head, a2_60, true);
 		exit_rc = 0;
 	} else if (prc == 0 && wrote > 0U) {
 		write_calib_state_file("applied", chip_used, fmt_used,
 				       src_mnt->part_idx, src_mnt->part_name,
 				       src_disp, req_mode, false,
-				       bus, wrote, apd_head, a2_60, true);
+				       state_bus, wrote, apd_head, a2_60, true);
 		exit_rc = 0;
 	} else {
 		fprintf(stderr, "zte-pon-calibrate: %s calibration failed (rc=%d, wrote=%u)\n",
@@ -2019,7 +2225,7 @@ int zte_pon_calibrate_main(int argc, char **argv)
 		write_calib_state_file("failed", chip_used, fmt_used,
 				       src_mnt->part_idx, src_mnt->part_name,
 				       src_disp, req_mode, false,
-				       bus, wrote, apd_head, a2_60, false);
+				       state_bus, wrote, apd_head, a2_60, false);
 		exit_rc = 1;
 	}
 
